@@ -1,0 +1,164 @@
+"""Pydantic schemas and normalization rules for extracted meeting insights."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+NOT_SPECIFIED = "Not specified"
+
+_MISSING_TOKENS = {
+    "",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nil",
+    "unknown",
+    "unspecified",
+    "not specified",
+    "not mentioned",
+    "tbd",
+    "to be determined",
+    "-",
+    "--",
+}
+
+_PRIORITY_MAP = {
+    "high": "High",
+    "urgent": "High",
+    "critical": "High",
+    "p0": "High",
+    "p1": "High",
+    "medium": "Medium",
+    "med": "Medium",
+    "normal": "Medium",
+    "p2": "Medium",
+    "low": "Low",
+    "minor": "Low",
+    "p3": "Low",
+}
+
+_STATUS_MAP = {
+    "pending": "Pending",
+    "to do": "Pending",
+    "todo": "Pending",
+    "open": "Pending",
+    "not started": "Pending",
+    "in progress": "In Progress",
+    "in-progress": "In Progress",
+    "ongoing": "In Progress",
+    "started": "In Progress",
+    "wip": "In Progress",
+    "blocked": "Blocked",
+    "on hold": "Blocked",
+    "stuck": "Blocked",
+    "done": "Done",
+    "completed": "Done",
+    "complete": "Done",
+    "finished": "Done",
+}
+
+PRIORITY_OPTIONS = ["High", "Medium", "Low", NOT_SPECIFIED]
+STATUS_OPTIONS = ["Pending", "In Progress", "Blocked", "Done", NOT_SPECIFIED]
+
+
+def _normalize_optional_text(value: Any) -> str:
+    """Normalize empty or placeholder values to `'Not specified'`."""
+    if value is None:
+        return NOT_SPECIFIED
+    text = str(value).strip()
+    if text.lower() in _MISSING_TOKENS:
+        return NOT_SPECIFIED
+    return text
+
+
+def _normalize_string_list(value: Any) -> list[str]:
+    """Ensure a field is a clean list of non-empty strings."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("Expected a list of text items.")
+    cleaned: list[str] = []
+    for item in value:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text and text.lower() not in _MISSING_TOKENS:
+            cleaned.append(text)
+    return cleaned
+
+
+class ActionItem(BaseModel):
+    """A single actionable task extracted from a meeting transcript."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    action_item: str = Field(..., min_length=1, description="Clear description of the task.")
+    owner: str = Field(default=NOT_SPECIFIED, description="Person or team responsible.")
+    deadline: str = Field(default=NOT_SPECIFIED, description="Due date or timeframe stated.")
+    priority: str = Field(default=NOT_SPECIFIED, description="Task priority if stated.")
+    status: str = Field(default=NOT_SPECIFIED, description="Current task status if stated.")
+
+    @field_validator("action_item", mode="before")
+    @classmethod
+    def validate_action_item(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("Action item description cannot be null.")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("Action item description cannot be empty.")
+        return text
+
+    @field_validator("owner", "deadline", mode="before")
+    @classmethod
+    def normalize_owner_and_deadline(cls, value: Any) -> str:
+        return _normalize_optional_text(value)
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def normalize_priority(cls, value: Any) -> str:
+        text = _normalize_optional_text(value)
+        if text == NOT_SPECIFIED:
+            return NOT_SPECIFIED
+        return _PRIORITY_MAP.get(text.lower(), text)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, value: Any) -> str:
+        text = _normalize_optional_text(value)
+        if text == NOT_SPECIFIED:
+            return NOT_SPECIFIED
+        return _STATUS_MAP.get(text.lower(), text)
+
+
+class MeetingExtractionPayload(BaseModel):
+    """Validated JSON structure expected directly from the LLM."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    meeting_summary: str = Field(..., min_length=1)
+    action_items: list[ActionItem] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    key_decisions: list[str] = Field(default_factory=list)
+    follow_ups: list[str] = Field(default_factory=list)
+
+    @field_validator("meeting_summary", mode="before")
+    @classmethod
+    def validate_summary(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            raise ValueError("meeting_summary must be a non-empty string.")
+        return str(value).strip()
+
+    @field_validator("blockers", "key_decisions", "follow_ups", mode="before")
+    @classmethod
+    def validate_text_lists(cls, value: Any) -> list[str]:
+        return _normalize_string_list(value)
+
+
+class MeetingExtractionResult(MeetingExtractionPayload):
+    """Full meeting extraction result enriched with meeting metadata."""
+
+    meeting_title: str = Field(..., min_length=1)
+    meeting_date: str = Field(..., min_length=1)
