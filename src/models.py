@@ -162,3 +162,55 @@ class MeetingExtractionResult(MeetingExtractionPayload):
 
     meeting_title: str = Field(..., min_length=1)
     meeting_date: str = Field(..., min_length=1)
+
+
+def _normalize_blocker(value: Any) -> str:
+    """Normalize empty or placeholder blocker fields to `'None'`."""
+    if value is None:
+        return "None"
+    text = str(value).strip()
+    if not text or text.lower() in _MISSING_TOKENS:
+        return "None"
+    return text
+
+
+class TrackedTask(BaseModel):
+    """A persistent task stored in the Google Sheets Task Tracker."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    task_id: str = Field(..., min_length=1)
+    meeting_title: str = Field(..., min_length=1)
+    task_description: str = Field(..., min_length=1)
+    owner: str = Field(default=NOT_SPECIFIED)
+    deadline: str = Field(default=NOT_SPECIFIED)
+    priority: str = Field(default=NOT_SPECIFIED)
+    status: str = Field(default=NOT_SPECIFIED)
+    blocker: str = Field(default="None")
+    created_date: str = Field(..., min_length=1)
+
+    @field_validator("owner", "deadline", mode="before")
+    @classmethod
+    def normalize_owner_and_deadline(cls, value: Any) -> str:
+        return _normalize_optional_text(value)
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def normalize_priority(cls, value: Any) -> str:
+        text = _normalize_optional_text(value)
+        if text == NOT_SPECIFIED:
+            return NOT_SPECIFIED
+        return _PRIORITY_MAP.get(text.lower(), text)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, value: Any) -> str:
+        text = _normalize_optional_text(value)
+        if text == NOT_SPECIFIED:
+            return NOT_SPECIFIED
+        return _STATUS_MAP.get(text.lower(), text)
+
+    @field_validator("blocker", mode="before")
+    @classmethod
+    def normalize_blocker(cls, value: Any) -> str:
+        return _normalize_blocker(value)

@@ -11,11 +11,14 @@ build/
 venv/
 env/
 
-# Environment variables & secrets (NEVER commit API keys)
+# Environment variables & secrets (NEVER commit API keys or Google credentials)
 .env
 .env.*
 !.env.example
 .streamlit/secrets.toml
+service_account.json
+*service-account*.json
+credentials.json
 
 # Testing & tooling caches
 .pytest_cache/

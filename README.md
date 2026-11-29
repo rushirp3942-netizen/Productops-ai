@@ -1,104 +1,95 @@
 # ProductOps AI
 
-**ProductOps AI** is a lightweight SaaS-style operations assistant built with **Python**, **Streamlit**, and an **LLM API** (OpenAI or Google Gemini).
+**ProductOps AI** is a lightweight SaaS-style operations assistant built with **Python**, **Streamlit**, an **LLM API** (OpenAI or Google Gemini), and **Google Sheets**.
 
-This repository implements **Feature 1: AI Meeting Action-Item Extractor**.
+### Implemented Features
+1. **Feature 1 — AI Meeting Action-Item Extractor**: Converts raw meeting transcripts into validated JSON summaries, editable action items, blockers, key decisions, follow-ups, and JSON/CSV exports.
+2. **Feature 2 — Automated Task Tracker**: Saves extracted action items to Google Sheets with unique IDs (`TSK-0001`), duplicate detection, inline editing (`Owner`, `Deadline`, `Priority`, `Status`), multi-filtering, automatic overdue detection, summary metrics, and CSV export.
 
 ---
 
 ## Architecture & File Structure
 
-Each file has one clear job so the project stays easy to understand and extend:
-
 ```text
 Productops-ai/
-├── app.py                          # Streamlit web interface (inputs, editable table, downloads)
+├── app.py                          # Streamlit workspace (Extractor tab + Task Tracker tab)
 ├── src/
 │   ├── __init__.py
-│   ├── config.py                   # Reads API keys securely from st.secrets or .env
-│   ├── models.py                   # Pydantic schemas & "Not specified" normalization
-│   ├── prompts.py                  # Grounded LLM prompt rules & sample meeting transcript
+│   ├── config.py                   # Loads LLM keys & Google Sheets credentials securely
+│   ├── models.py                   # Pydantic schemas (ActionItem, TrackedTask, validation)
+│   ├── prompts.py                  # Grounded LLM prompts & sample meeting transcript
 │   ├── llm_client.py               # OpenAI / Gemini API calls & JSON validation
-│   └── exporters.py                # Syncs table edits and exports JSON / CSV files
+│   ├── exporters.py                # Extractor table sync & JSON/CSV export helpers
+│   ├── task_tracker.py             # Task IDs, dedup, overdue checks, filters, metrics, CSV
+│   └── sheets_client.py            # Google Sheets read/append/update persistence store
 ├── tests/
 │   ├── __init__.py
-│   └── test_extractor.py           # Automated unit tests
+│   ├── test_extractor.py           # Feature 1 unit tests
+│   └── test_task_tracker.py        # Feature 2 unit tests
 ├── .streamlit/
 │   ├── config.toml                 # Clean SaaS theme colors
-│   └── secrets.toml.example        # Template for Streamlit secrets
+│   └── secrets.toml.example        # Template for LLM keys & Google Sheets credentials
 ├── .env.example                    # Template for environment variables
-├── .gitignore                      # Keeps API keys and cache files out of Git
+├── .gitignore                      # Keeps API keys, JSON keys, and caches out of Git
 ├── requirements.txt                # Python packages needed to run the app
 └── README.md                       # Project documentation
 ```
 
-### How Data Flows
+### How Feature 1 & Feature 2 Work Together
 
-1. **User Input (`app.py`)**: You enter a meeting title, date, and transcript (or click **Load Sample Transcript**).
-2. **Configuration (`src/config.py`)**: Safely loads your API key from `.streamlit/secrets.toml` or `.env`.
-3. **LLM Extraction (`src/prompts.py` + `src/llm_client.py`)**: Sends the transcript with strict grounding instructions (`temperature=0`, JSON mode) so the model never invents missing details.
-4. **Validation (`src/models.py`)**: Pydantic checks every field and converts missing owners, deadlines, priorities, or statuses to `"Not specified"`.
-5. **Review & Export (`app.py` + `src/exporters.py`)**: You review or edit action items in an interactive table and download the updated results as **JSON** or **CSV**.
+1. **Extract (`app.py` + `src/llm_client.py` + `src/models.py`)**: Paste a transcript (or click **Load Sample Transcript**) and click **Extract Action Items**. Missing fields normalize to `"Not specified"`.
+2. **Save to Google Sheets (`src/task_tracker.py` + `src/sheets_client.py`)**: Click **Save to Task Tracker**. New tasks receive sequential IDs (`TSK-0001`, `TSK-0002`, ...) and duplicates (matching meeting title + task description) are automatically skipped.
+3. **Track, Filter & Edit (`app.py` + `src/task_tracker.py`)**: Switch to **Automated Task Tracker** to view summary KPIs (`Total`, `Completed`, `Pending`, `Blocked`, `Overdue`), filter by owner/status/priority, edit `Owner`/`Deadline`/`Priority`/`Status`, save back to Google Sheets, or export CSV.
 
 ---
 
 ## Setup Instructions
 
-### 1. Prerequisites
-- Python **3.10+** installed on your machine.
-- An API key from **OpenAI** (`OPENAI_API_KEY`) or **Google Gemini** (`GEMINI_API_KEY`).
-
-### 2. Create a Virtual Environment & Install Dependencies
+### 1. Create Virtual Environment & Install Dependencies
 
 ```bash
 python -m venv .venv
 ```
 
-Activate it:
-- **Windows (PowerShell):**
-  ```powershell
-  .\.venv\Scripts\Activate.ps1
-  ```
-- **macOS / Linux:**
-  ```bash
-  source .venv/bin/activate
-  ```
+Activate on Windows (PowerShell):
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
 
 Install packages:
 ```bash
 pip install -r requirements.txt
 ```
 
-### 3. Add Your API Key (Choose One Method)
+### 2. Configure LLM API Key (`.streamlit/secrets.toml`)
 
-**Option A — Streamlit Secrets (Recommended for Streamlit):**
-1. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
-2. Replace the placeholder with your real key:
-   ```toml
-   LLM_PROVIDER = "openai"
-   OPENAI_API_KEY = "sk-..."
-   ```
+Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and add either your OpenAI or Google Gemini API key:
 
-**Option B — Environment Variable / `.env` File:**
-1. Copy `.env.example` to `.env`.
-2. Replace the placeholder with your real key:
-   ```env
-   LLM_PROVIDER=openai
-   OPENAI_API_KEY=sk-...
-   ```
+```toml
+LLM_PROVIDER = "gemini"
+GEMINI_API_KEY = "your_real_gemini_key"
+```
 
-> Never commit `.streamlit/secrets.toml` or `.env` to Git. Both are listed in `.gitignore`.
+### 3. Configure Google Sheets for Feature 2
 
-### 4. Run the App
+1. Go to [Google Cloud Console](https://console.cloud.google.com/) and create or select a project.
+2. Open **APIs & Services → Library**, search for **Google Sheets API**, and click **Enable**.
+3. Go to **APIs & Services → Credentials → Create Credentials → Service Account**.
+4. Open the created Service Account → **Keys** tab → **Add Key → Create new key → JSON** and download the JSON file.
+5. Create a blank **Google Sheet** in Google Drive and copy its URL (or Spreadsheet ID from `/spreadsheets/d/<ID>/edit`).
+6. Click **Share** on the Google Sheet and share it as **Editor** with the `client_email` inside your downloaded JSON file.
+7. Add `GOOGLE_SHEET_ID` and `[gcp_service_account]` to `.streamlit/secrets.toml` (see `.streamlit/secrets.toml.example` for the exact fields).
 
+> Never commit `.streamlit/secrets.toml`, `.env`, or any `service_account.json` file to Git. They are all excluded by `.gitignore`.
+
+### 4. Run the App & Tests
+
+Run the Streamlit app:
 ```bash
 streamlit run app.py
 ```
 
-Open the local URL printed in your terminal (typically `http://localhost:8501`).
-
-### 5. Run Automated Tests
-
+Run the automated test suite:
 ```bash
-pytest
+pytest -v
 ```
