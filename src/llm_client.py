@@ -14,13 +14,21 @@ from src.models import (
     MeetingExtractionPayload,
     MeetingExtractionResult,
     SprintHealthReportAI,
+    StatusAssistantAIResponse,
     TrackedTask,
 )
 from src.prompts import (
     SPRINT_REPORT_SYSTEM_PROMPT,
+    STATUS_ASSISTANT_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
     build_sprint_report_prompt,
+    build_status_assistant_prompt,
     build_user_prompt,
+)
+from src.status_assistant import (
+    RetrievedStatusContext,
+    StatusAssistantResult,
+    finalize_assistant_result,
 )
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -113,6 +121,11 @@ def parse_and_validate_response(
 def parse_and_validate_sprint_report(raw_text: str) -> SprintHealthReportAI:
     """Parse raw LLM text into JSON and validate it as a `SprintHealthReportAI`."""
     return _parse_json_model(raw_text, SprintHealthReportAI)
+
+
+def parse_and_validate_status_answer(raw_text: str) -> StatusAssistantAIResponse:
+    """Parse raw LLM text into JSON and validate it as a `StatusAssistantAIResponse`."""
+    return _parse_json_model(raw_text, StatusAssistantAIResponse)
 
 
 def _call_openai(config: AppConfig, system_prompt: str, user_prompt: str) -> str:
@@ -240,3 +253,43 @@ def generate_sprint_health_report(
     user_prompt = build_sprint_report_prompt(metrics_json, tasks_json)
     raw_text = _call_llm_json(config, SPRINT_REPORT_SYSTEM_PROMPT, user_prompt)
     return parse_and_validate_sprint_report(raw_text)
+
+
+def answer_status_question(
+    *,
+    config: AppConfig | None,
+    retrieved: RetrievedStatusContext,
+    recent_history: list[dict[str, str]] | None = None,
+) -> StatusAssistantResult:
+    """Generate a grounded natural-language answer for the AI Product Status Assistant."""
+    if not retrieved.has_any_data:
+        return StatusAssistantResult(
+            answer=(
+                "I could not find any task or meeting records yet. Extract a meeting in **Meeting "
+                "Action-Item Extractor**, sync from **Google Sheets**, or switch to **Sample Data** "
+                "to test questions."
+            ),
+            information_found=False,
+            sources_used=retrieved.sources_selected,
+            cited_task_ids=[],
+            cited_meetings=[],
+            cited_sprints=[],
+            supporting_tasks=[],
+            supporting_meetings=[],
+            computed_facts=retrieved.computed_facts,
+        )
+
+    computed_facts_json = json.dumps(retrieved.computed_facts, indent=2)
+    tasks_json = json.dumps([t.model_dump() for t in retrieved.matched_tasks], indent=2)
+    meetings_json = json.dumps([m.model_dump() for m in retrieved.matched_meetings], indent=2)
+
+    user_prompt = build_status_assistant_prompt(
+        question=retrieved.question,
+        computed_facts_json=computed_facts_json,
+        tasks_json=tasks_json,
+        meetings_json=meetings_json,
+        recent_history=recent_history,
+    )
+    raw_text = _call_llm_json(config, STATUS_ASSISTANT_SYSTEM_PROMPT, user_prompt)
+    ai_response = parse_and_validate_status_answer(raw_text)
+    return finalize_assistant_result(ai_response, retrieved)

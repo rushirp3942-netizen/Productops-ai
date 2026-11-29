@@ -19,6 +19,7 @@ from src.llm_client import (
     ConfigurationError,
     LLMAPIError,
     MalformedResponseError,
+    answer_status_question,
     extract_meeting_insights,
     generate_sprint_health_report,
 )
@@ -29,6 +30,7 @@ from src.models import (
     SPILLOVER_OPTIONS,
     STATUS_OPTIONS,
     MeetingExtractionResult,
+    MeetingRecord,
     SprintHealthReportAI,
     TrackedTask,
 )
@@ -43,6 +45,12 @@ from src.sprint_report import (
     list_available_sprints,
     sprint_report_to_csv_bytes,
     sprint_report_to_pdf_bytes,
+)
+from src.status_assistant import (
+    SUGGESTED_QUESTIONS,
+    StatusAssistantResult,
+    get_sample_meeting_records,
+    retrieve_and_compute_context,
 )
 from src.task_tracker import (
     apply_tracker_edits,
@@ -138,6 +146,10 @@ def _init_session_state() -> None:
         "sprint_use_sample": False,
         "sprint_ai_reports": {},
         "sprint_ai_raw_error": None,
+        "meeting_records": [],
+        "meetings_loaded": False,
+        "assistant_messages": [],
+        "assistant_use_sample": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -257,6 +269,36 @@ def _render_list_card(title: str, items: list[str], empty_message: str) -> None:
     )
 
 
+def _upsert_session_meeting_record(
+    result: MeetingExtractionResult,
+    saved_record: MeetingRecord | None = None,
+) -> None:
+    """Store or update an extracted meeting summary in session state."""
+    records: list[MeetingRecord] = list(st.session_state.get("meeting_records", []))
+    target_key = (result.meeting_title.strip().lower(), result.meeting_date.strip())
+
+    record = saved_record or MeetingRecord(
+        meeting_id=f"SES-{len(records) + 1:04d}",
+        meeting_title=result.meeting_title.strip(),
+        meeting_date=result.meeting_date.strip(),
+        meeting_summary=result.meeting_summary,
+        key_decisions=result.key_decisions,
+        follow_ups=result.follow_ups,
+        blockers=result.blockers,
+        action_item_count=len(result.action_items),
+    )
+
+    replaced = False
+    for idx, existing in enumerate(records):
+        if (existing.meeting_title.strip().lower(), existing.meeting_date.strip()) == target_key:
+            records[idx] = record
+            replaced = True
+            break
+    if not replaced:
+        records.append(record)
+    st.session_state["meeting_records"] = records
+
+
 def _save_extracted_to_sheets(
     result: MeetingExtractionResult,
     sprint_id: str = NOT_SPECIFIED,
@@ -292,6 +334,9 @@ def _save_extracted_to_sheets(
             elif new_tasks:
                 store.append_tasks(new_tasks)
 
+            saved_meeting = store.save_meeting(result)
+            _upsert_session_meeting_record(result, saved_record=saved_meeting)
+            st.session_state["meetings_loaded"] = True
             st.session_state["tracker_tasks"] = all_tasks
             st.session_state["tracker_loaded"] = True
             st.session_state["tracker_error"] = None
@@ -515,6 +560,7 @@ def _render_extractor_tab(selected_provider: str | None) -> None:
                     )
                     st.session_state["extraction_result"] = result
                     st.session_state["table_version"] += 1
+                    _upsert_session_meeting_record(result)
                 except ConfigurationError as exc:
                     st.error(f"Configuration error: {exc}")
                 except LLMAPIError as exc:
@@ -532,7 +578,7 @@ def _render_extractor_tab(selected_provider: str | None) -> None:
 
 
 def _sync_tracker_from_sheets() -> None:
-    """Load all tracked tasks from Google Sheets into session state."""
+    """Load all tracked tasks and meeting records from Google Sheets into session state."""
     store = GoogleSheetsTaskStore(load_sheets_config())
     try:
         tasks = store.load_tasks()
@@ -540,6 +586,13 @@ def _sync_tracker_from_sheets() -> None:
         st.session_state["tracker_loaded"] = True
         st.session_state["tracker_error"] = None
         st.session_state["tracker_table_version"] += 1
+        try:
+            meetings = store.load_meetings()
+            st.session_state["meeting_records"] = meetings
+            st.session_state["meetings_loaded"] = True
+        except (SheetsConfigurationError, SheetsAPIError):
+            # Keep session meeting records if the Meetings tab cannot be synced yet.
+            pass
     except (SheetsConfigurationError, SheetsAPIError) as exc:
         st.session_state["tracker_error"] = str(exc)
         st.session_state["tracker_loaded"] = True
@@ -1096,6 +1149,217 @@ def _render_sprint_report_tab(selected_provider: str | None) -> None:
         )
 
 
+def _render_supporting_evidence(msg: dict[str, object]) -> None:
+    """Render structured supporting Task IDs, Owners, Deadlines, Sprints, and Meetings."""
+    sources_used = msg.get("sources_used") or []
+    cited_sprints = msg.get("cited_sprints") or []
+    supporting_tasks: list[TrackedTask] = msg.get("supporting_tasks") or []  # type: ignore[assignment]
+    supporting_meetings: list[MeetingRecord] = msg.get("supporting_meetings") or []  # type: ignore[assignment]
+
+    meta_parts: list[str] = []
+    if sources_used:
+        meta_parts.append(f"**Data Sources:** {', '.join(str(s) for s in sources_used)}")
+    if cited_sprints:
+        meta_parts.append(f"**Sprints:** {', '.join(str(s) for s in cited_sprints)}")
+    if meta_parts:
+        st.caption(" • ".join(meta_parts))
+
+    if supporting_tasks or supporting_meetings:
+        with st.expander("📎 View Supporting Records", expanded=False):
+            if supporting_tasks:
+                st.markdown("**Referenced Tasks**")
+                task_rows = [
+                    {
+                        "Task ID": t.task_id,
+                        "Task Description": t.task_description,
+                        "Owner": t.owner,
+                        "Deadline": t.deadline,
+                        "Status": t.status,
+                        "Priority": t.priority,
+                        "Sprint": f"{t.sprint_id} ({t.sprint_name})" if t.sprint_id != NOT_SPECIFIED else NOT_SPECIFIED,
+                        "Meeting Title": t.meeting_title,
+                    }
+                    for t in supporting_tasks
+                ]
+                st.dataframe(pd.DataFrame(task_rows), width="stretch", hide_index=True)
+
+            if supporting_meetings:
+                st.markdown("**Referenced Meetings**")
+                for mtg in supporting_meetings:
+                    st.markdown(
+                        f"- **{mtg.meeting_title}** (`{mtg.meeting_date}`, ID: `{mtg.meeting_id}`): "
+                        f"{mtg.meeting_summary}"
+                    )
+
+
+def _handle_assistant_question(
+    *,
+    question: str,
+    selected_provider: str | None,
+    tasks: list[TrackedTask],
+    meetings: list[MeetingRecord],
+    today: date,
+) -> None:
+    """Run retrieval + Python calculations + LLM generation and append to chat history."""
+    cleaned_q = question.strip()
+    if not cleaned_q:
+        return
+
+    chat_history: list[dict[str, object]] = st.session_state["assistant_messages"]
+    recent_turns = [
+        {"role": str(m["role"]), "content": str(m["content"])}
+        for m in chat_history[-6:]
+    ]
+    chat_history.append({"role": "user", "content": cleaned_q})
+
+    retrieved = retrieve_and_compute_context(
+        question=cleaned_q,
+        tasks=tasks,
+        meetings=meetings,
+        reference_date=today,
+    )
+    llm_config = load_llm_config(selected_provider)
+
+    try:
+        result: StatusAssistantResult = answer_status_question(
+            config=llm_config,
+            retrieved=retrieved,
+            recent_history=recent_turns,
+        )
+        chat_history.append(
+            {
+                "role": "assistant",
+                "content": result.answer,
+                "sources_used": result.sources_used,
+                "cited_sprints": result.cited_sprints,
+                "supporting_tasks": result.supporting_tasks,
+                "supporting_meetings": result.supporting_meetings,
+                "information_found": result.information_found,
+            }
+        )
+    except (ConfigurationError, LLMAPIError, MalformedResponseError) as exc:
+        chat_history.append(
+            {
+                "role": "assistant",
+                "content": f"⚠️ Unable to generate AI response: {exc}",
+                "sources_used": retrieved.sources_selected,
+                "cited_sprints": [],
+                "supporting_tasks": retrieved.matched_tasks[:5],
+                "supporting_meetings": retrieved.matched_meetings[:3],
+                "information_found": False,
+            }
+        )
+
+
+def _render_status_assistant_tab(selected_provider: str | None) -> None:
+    """Render Feature 4: AI Product Status Assistant conversational interface."""
+    today = date.today()
+    sheets_config = load_sheets_config()
+
+    h_col, sample_col, live_col, clear_col = st.columns([2.2, 1.1, 1.1, 0.8])
+    with h_col:
+        st.subheader("AI Product Status Assistant")
+        st.caption(
+            "Ask questions about tasks, deadlines, owners, blockers, meetings, and sprint performance. "
+            "All numbers are calculated in Python from your actual records."
+        )
+    with sample_col:
+        st.write("")
+        if st.button("🧪 Use Sample Data", key="assistant_use_sample_btn", width="stretch"):
+            st.session_state["assistant_use_sample"] = True
+    with live_col:
+        st.write("")
+        if st.button("🔄 Use Live Data", key="assistant_use_live_btn", width="stretch"):
+            st.session_state["assistant_use_sample"] = False
+            if sheets_config is not None:
+                with st.spinner("Syncing live tasks and meetings..."):
+                    _sync_tracker_from_sheets()
+    with clear_col:
+        st.write("")
+        if st.button("🗑️ Clear Chat", key="assistant_clear_chat_btn", width="stretch"):
+            st.session_state["assistant_messages"] = []
+
+    using_sample = bool(st.session_state.get("assistant_use_sample"))
+    if using_sample:
+        active_tasks = get_sample_sprint_tasks(reference_date=today)
+        active_meetings = get_sample_meeting_records(reference_date=today)
+        source_badge = "Sample Dataset (`SPR-12`, `SPR-13`, and 4 sample meetings)"
+    else:
+        if sheets_config is not None and not st.session_state["tracker_loaded"]:
+            with st.spinner("Loading live tasks and meetings from Google Sheets..."):
+                _sync_tracker_from_sheets()
+
+        active_tasks = list(st.session_state.get("tracker_tasks", []))
+        active_meetings = list(st.session_state.get("meeting_records", []))
+        source_badge = "Live Google Sheets & Session Records"
+
+        if st.session_state.get("tracker_error"):
+            st.error(f"Google Sheets error: {st.session_state['tracker_error']}")
+            st.caption("Tip: Click **🧪 Use Sample Data** above to test the assistant right away.")
+
+    sprints_count = len(list_available_sprints(active_tasks))
+    st.info(
+        f"**Active Data Source:** {source_badge} • "
+        f"**{len(active_tasks)}** task(s) • **{sprints_count}** sprint(s) • **{len(active_meetings)}** meeting record(s)"
+    )
+
+    if not active_tasks and not active_meetings:
+        st.warning(
+            "No task or meeting records are loaded yet. Extract a meeting, connect Google Sheets, "
+            "or click **🧪 Use Sample Data** above."
+        )
+
+    with st.expander("💡 Suggested Questions for First-Time Users", expanded=len(st.session_state["assistant_messages"]) == 0):
+        q_cols = st.columns(2)
+        for idx, suggestion in enumerate(SUGGESTED_QUESTIONS):
+            with q_cols[idx % 2]:
+                if st.button(suggestion, key=f"suggested_q_{idx}", width="stretch"):
+                    with st.spinner("Retrieving records and calculating answer..."):
+                        _handle_assistant_question(
+                            question=suggestion,
+                            selected_provider=selected_provider,
+                            tasks=active_tasks,
+                            meetings=active_meetings,
+                            today=today,
+                        )
+                    st.rerun()
+
+    # Render session chat history
+    for msg in st.session_state["assistant_messages"]:
+        role = str(msg["role"])
+        with st.chat_message(role):
+            st.markdown(str(msg["content"]))
+            if role == "assistant":
+                _render_supporting_evidence(msg)
+
+    # Chat input form kept scoped neatly inside this tab
+    with st.form("status_assistant_input_form", clear_on_submit=True):
+        in_col, send_col = st.columns([5, 1])
+        with in_col:
+            user_question = st.text_input(
+                "Ask a product status question",
+                placeholder="e.g., Which tasks are overdue, what blocked Priya, or what was decided in Sprint 12?",
+                label_visibility="collapsed",
+                key="assistant_question_input",
+            )
+        with send_col:
+            send_clicked = st.form_submit_button("Ask ⚡", type="primary", width="stretch")
+
+    if send_clicked:
+        if not user_question.strip():
+            st.warning("Please enter a question or click one of the suggested questions above.")
+        else:
+            with st.spinner("Retrieving records and calculating answer..."):
+                _handle_assistant_question(
+                    question=user_question,
+                    selected_provider=selected_provider,
+                    tasks=active_tasks,
+                    meetings=active_meetings,
+                    today=today,
+                )
+            st.rerun()
+
+
 def main() -> None:
     """Main Streamlit entry point."""
     _inject_saas_styles()
@@ -1107,15 +1371,16 @@ def main() -> None:
     st.markdown('<h1 class="hero-title">ProductOps AI</h1>', unsafe_allow_html=True)
     st.markdown(
         '<p class="hero-subtitle">Extract action items from meetings, track tasks in Google Sheets, '
-        "and generate AI-powered Sprint Health Reports.</p>",
+        "generate Sprint Health Reports, and ask your AI Status Assistant.</p>",
         unsafe_allow_html=True,
     )
 
-    tab_extractor, tab_tracker, tab_sprint = st.tabs(
+    tab_extractor, tab_tracker, tab_sprint, tab_assistant = st.tabs(
         [
             "📝 Meeting Action-Item Extractor",
             "📋 Automated Task Tracker",
             "📊 Sprint Health Report",
+            "💬 AI Status Assistant",
         ]
     )
     with tab_extractor:
@@ -1124,6 +1389,8 @@ def main() -> None:
         _render_tracker_tab()
     with tab_sprint:
         _render_sprint_report_tab(selected_provider)
+    with tab_assistant:
+        _render_status_assistant_tab(selected_provider)
 
 
 if __name__ == "__main__":

@@ -93,3 +93,53 @@ def build_sprint_report_prompt(metrics_json: str, tasks_json: str) -> str:
         "Actual Sprint Task Records:\n"
         f"{tasks_json}"
     )
+
+
+STATUS_ASSISTANT_SYSTEM_PROMPT = """You are the ProductOps AI Status Assistant.
+Your job is to answer user questions about projects, meetings, tasks, deadlines, owners, sprint performance, and blockers.
+
+CRITICAL ACCURACY RULES:
+1. Answer using ONLY the Python-computed facts, task records, sprint metrics, and meeting records provided in the prompt.
+2. NEVER calculate or guess numbers yourself when exact counts/rates are provided in `Computed Facts`. Use the exact numbers provided.
+3. NEVER invent owners, deadlines, task IDs, sprint names, blockers, meeting decisions, or project updates.
+4. Cite specific supporting details when available: Task IDs (e.g., SPR12-04), Meeting Titles and Dates, Owners, Deadlines, and Sprint IDs/Names.
+5. If the requested person, sprint, task, project, or metric does not exist or is unavailable in the provided records, set `"information_found": false` and clearly state in `"answer"` that the information could not be found in the current records.
+6. Return ONLY a single valid JSON object matching the schema below, with no markdown fences and no extra commentary.
+
+REQUIRED JSON SCHEMA:
+{
+  "answer": "Clear, helpful natural-language response citing exact computed numbers and supporting task/meeting details.",
+  "information_found": true,
+  "cited_task_ids": ["List of exact Task IDs referenced, e.g. SPR12-04"],
+  "cited_meetings": ["List of exact Meeting Titles referenced"],
+  "cited_sprints": ["List of exact Sprint IDs or Sprint Names referenced"]
+}
+"""
+
+
+def build_status_assistant_prompt(
+    *,
+    question: str,
+    computed_facts_json: str,
+    tasks_json: str,
+    meetings_json: str,
+    recent_history: list[dict[str, str]] | None = None,
+) -> str:
+    """Build the grounded user prompt for the AI Product Status Assistant."""
+    history_block = ""
+    if recent_history:
+        formatted = "\n".join(
+            f"{msg['role'].capitalize()}: {msg['content']}" for msg in recent_history[-6:]
+        )
+        history_block = f"Recent Conversation History:\n{formatted}\n\n"
+
+    return (
+        f"{history_block}"
+        f"Current Question: {question.strip()}\n\n"
+        "Python-Computed Facts & Metrics (Source of Truth):\n"
+        f"{computed_facts_json}\n\n"
+        "Retrieved Task Records:\n"
+        f"{tasks_json}\n\n"
+        "Retrieved Meeting Records:\n"
+        f"{meetings_json}"
+    )

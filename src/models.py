@@ -313,3 +313,47 @@ class SprintHealthReportAI(BaseModel):
     @classmethod
     def validate_report_lists(cls, value: Any) -> list[str]:
         return _normalize_string_list(value)
+
+
+class MeetingRecord(BaseModel):
+    """A persisted meeting record stored in Google Sheets (`Meetings` tab) or session."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    meeting_id: str = Field(..., min_length=1)
+    meeting_title: str = Field(..., min_length=1)
+    meeting_date: str = Field(..., min_length=1)
+    meeting_summary: str = Field(..., min_length=1)
+    key_decisions: list[str] = Field(default_factory=list)
+    follow_ups: list[str] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    action_item_count: int = Field(default=0, ge=0)
+
+    @field_validator("key_decisions", "follow_ups", "blockers", mode="before")
+    @classmethod
+    def validate_lists(cls, value: Any) -> list[str]:
+        return _normalize_string_list(value)
+
+
+class StatusAssistantAIResponse(BaseModel):
+    """Validated structured JSON response returned by the AI Status Assistant."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    answer: str = Field(..., min_length=1)
+    information_found: bool = Field(default=True)
+    cited_task_ids: list[str] = Field(default_factory=list)
+    cited_meetings: list[str] = Field(default_factory=list)
+    cited_sprints: list[str] = Field(default_factory=list)
+
+    @field_validator("answer", mode="before")
+    @classmethod
+    def validate_answer(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            raise ValueError("answer must be a non-empty string.")
+        return str(value).strip()
+
+    @field_validator("cited_task_ids", "cited_meetings", "cited_sprints", mode="before")
+    @classmethod
+    def validate_citations(cls, value: Any) -> list[str]:
+        return _normalize_string_list(value)

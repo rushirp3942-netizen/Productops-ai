@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Any
 
 from src.config import SheetsConfig
-from src.models import NOT_SPECIFIED, TrackedTask
+from src.models import NOT_SPECIFIED, MeetingExtractionResult, MeetingRecord, TrackedTask
 from src.task_tracker import TRACKER_HEADERS
 
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+MEETINGS_WORKSHEET_NAME = "Meetings"
+MEETING_HEADERS = [
+    "Meeting ID",
+    "Meeting Title",
+    "Meeting Date",
+    "Meeting Summary",
+    "Key Decisions",
+    "Follow-Ups",
+    "Blockers",
+    "Action Item Count",
+]
 _TRUSTSTORE_INJECTED = False
 
 
@@ -100,19 +112,90 @@ def _row_to_task(row: list[str], col_index: dict[str, int]) -> TrackedTask | Non
     )
 
 
+def _meeting_to_row(record: MeetingRecord) -> list[str]:
+    """Serialize a `MeetingRecord` into a Google Sheets row."""
+    return [
+        record.meeting_id,
+        record.meeting_title,
+        record.meeting_date,
+        record.meeting_summary,
+        json.dumps(record.key_decisions, ensure_ascii=False),
+        json.dumps(record.follow_ups, ensure_ascii=False),
+        json.dumps(record.blockers, ensure_ascii=False),
+        str(record.action_item_count),
+    ]
+
+
+def _parse_list_cell(raw_val: str) -> list[str]:
+    """Parse a JSON list cell or semicolon/newline delimited fallback into a list."""
+    cleaned = raw_val.strip()
+    if not cleaned:
+        return []
+    if cleaned.startswith("["):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            pass
+    return [part.strip() for part in cleaned.split(";") if part.strip()]
+
+
+def _row_to_meeting(row: list[str], col_index: dict[str, int]) -> MeetingRecord | None:
+    """Parse a raw Google Sheets `Meetings` row into a `MeetingRecord`."""
+    if not any(str(cell).strip() for cell in row):
+        return None
+
+    def _cell(header: str, default: str = "") -> str:
+        idx = col_index.get(header.lower())
+        if idx is None or idx >= len(row):
+            return default
+        val = str(row[idx]).strip()
+        return val if val else default
+
+    meeting_id = _cell("meeting id")
+    meeting_title = _cell("meeting title")
+    meeting_summary = _cell("meeting summary")
+    if not meeting_id or not meeting_title or not meeting_summary:
+        return None
+
+    try:
+        item_count = max(int(_cell("action item count", "0")), 0)
+    except ValueError:
+        item_count = 0
+
+    return MeetingRecord(
+        meeting_id=meeting_id,
+        meeting_title=meeting_title,
+        meeting_date=_cell("meeting date", date.today().isoformat()),
+        meeting_summary=meeting_summary,
+        key_decisions=_parse_list_cell(_cell("key decisions")),
+        follow_ups=_parse_list_cell(_cell("follow-ups")),
+        blockers=_parse_list_cell(_cell("blockers")),
+        action_item_count=item_count,
+    )
+
+
 class GoogleSheetsTaskStore:
     """Read/write task repository backed by a Google Sheets worksheet."""
 
     def __init__(self, config: SheetsConfig | None) -> None:
         self.config = config
 
-    def _connect_worksheet(self) -> Any:
-        """Authenticate with Google Sheets and return the target worksheet."""
+    def _connect_worksheet(
+        self,
+        worksheet_name: str | None = None,
+        headers: list[str] | None = None,
+    ) -> Any:
+        """Authenticate with Google Sheets and return the requested worksheet."""
         if self.config is None:
             raise SheetsConfigurationError(
                 "Google Sheets is not configured yet. Add `GOOGLE_SHEET_ID` and "
                 "`[gcp_service_account]` to `.streamlit/secrets.toml` (or `.env`)."
             )
+
+        target_name = worksheet_name or self.config.worksheet_name
+        target_headers = headers or TRACKER_HEADERS
 
         try:
             _use_system_trust_store()
@@ -161,35 +244,41 @@ class GoogleSheetsTaskStore:
             raise SheetsAPIError(f"Could not connect to Google Sheets: {exc}") from exc
 
         try:
-            worksheet = spreadsheet.worksheet(self.config.worksheet_name)
+            worksheet = spreadsheet.worksheet(target_name)
         except WorksheetNotFound:
             try:
                 worksheet = spreadsheet.add_worksheet(
-                    title=self.config.worksheet_name,
+                    title=target_name,
                     rows=200,
-                    cols=len(TRACKER_HEADERS),
+                    cols=len(target_headers),
                 )
-                worksheet.update(range_name="A1", values=[TRACKER_HEADERS], value_input_option="USER_ENTERED")
+                worksheet.update(range_name="A1", values=[target_headers], value_input_option="USER_ENTERED")
                 return worksheet
             except Exception as exc:
                 raise SheetsAPIError(
-                    f"Could not create worksheet `{self.config.worksheet_name}`: {exc}"
+                    f"Could not create worksheet `{target_name}`: {exc}"
                 ) from exc
         except APIError as exc:
-            raise SheetsAPIError(f"Error opening worksheet `{self.config.worksheet_name}`: {exc}") from exc
+            raise SheetsAPIError(f"Error opening worksheet `{target_name}`: {exc}") from exc
 
         return worksheet
 
-    def _ensure_headers(self, worksheet: Any, rows: list[list[str]]) -> list[list[str]]:
-        """Ensure row 1 contains all current headers, upgrading legacy sheets cleanly."""
+    def _ensure_headers(
+        self,
+        worksheet: Any,
+        rows: list[list[str]],
+        headers: list[str] | None = None,
+    ) -> list[list[str]]:
+        """Ensure row 1 contains all expected headers, upgrading legacy sheets cleanly."""
+        target_headers = headers or TRACKER_HEADERS
         if not rows or not any(cell.strip() for cell in rows[0]):
-            worksheet.update(range_name="A1", values=[TRACKER_HEADERS], value_input_option="USER_ENTERED")
-            return [TRACKER_HEADERS]
+            worksheet.update(range_name="A1", values=[target_headers], value_input_option="USER_ENTERED")
+            return [target_headers]
         existing_headers = [c.strip().lower() for c in rows[0] if c.strip()]
-        expected_headers = [h.lower() for h in TRACKER_HEADERS]
+        expected_headers = [h.lower() for h in target_headers]
         if existing_headers != expected_headers and len(existing_headers) < len(expected_headers):
-            worksheet.update(range_name="A1", values=[TRACKER_HEADERS], value_input_option="USER_ENTERED")
-            rows[0] = TRACKER_HEADERS
+            worksheet.update(range_name="A1", values=[target_headers], value_input_option="USER_ENTERED")
+            rows[0] = target_headers
         return rows
 
     def load_tasks(self) -> list[TrackedTask]:
@@ -247,3 +336,73 @@ class GoogleSheetsTaskStore:
             raise
         except Exception as exc:
             raise SheetsAPIError(f"Failed to update tasks in Google Sheets: {exc}") from exc
+
+    def load_meetings(self) -> list[MeetingRecord]:
+        """Load all persisted meeting summaries, decisions, and follow-ups from `Meetings`."""
+        worksheet = self._connect_worksheet(MEETINGS_WORKSHEET_NAME, MEETING_HEADERS)
+        try:
+            raw_rows: list[list[str]] = worksheet.get_all_values()
+        except Exception as exc:
+            raise SheetsAPIError(f"Failed to read meetings from Google Sheets: {exc}") from exc
+
+        rows = self._ensure_headers(worksheet, raw_rows, MEETING_HEADERS)
+        if len(rows) <= 1:
+            return []
+
+        col_index = {h.strip().lower(): i for i, h in enumerate(rows[0]) if h.strip()}
+        meetings: list[MeetingRecord] = []
+        for row in rows[1:]:
+            parsed = _row_to_meeting(row, col_index)
+            if parsed is not None:
+                meetings.append(parsed)
+        return meetings
+
+    def save_meeting(self, result: MeetingExtractionResult) -> MeetingRecord:
+        """Persist a meeting extraction summary into the `Meetings` worksheet (deduplicated)."""
+        worksheet = self._connect_worksheet(MEETINGS_WORKSHEET_NAME, MEETING_HEADERS)
+        try:
+            raw_rows: list[list[str]] = worksheet.get_all_values()
+            rows = self._ensure_headers(worksheet, raw_rows, MEETING_HEADERS)
+            col_index = {h.strip().lower(): i for i, h in enumerate(rows[0]) if h.strip()}
+
+            existing: list[MeetingRecord] = []
+            for row in rows[1:]:
+                parsed = _row_to_meeting(row, col_index)
+                if parsed is not None:
+                    existing.append(parsed)
+
+            target_key = (result.meeting_title.strip().lower(), result.meeting_date.strip())
+            for idx, rec in enumerate(existing):
+                if (rec.meeting_title.strip().lower(), rec.meeting_date.strip()) == target_key:
+                    updated = MeetingRecord(
+                        meeting_id=rec.meeting_id,
+                        meeting_title=result.meeting_title.strip(),
+                        meeting_date=result.meeting_date.strip(),
+                        meeting_summary=result.meeting_summary,
+                        key_decisions=result.key_decisions,
+                        follow_ups=result.follow_ups,
+                        blockers=result.blockers,
+                        action_item_count=len(result.action_items),
+                    )
+                    existing[idx] = updated
+                    matrix = [MEETING_HEADERS, *(_meeting_to_row(m) for m in existing)]
+                    worksheet.update(range_name="A1", values=matrix, value_input_option="USER_ENTERED")
+                    return updated
+
+            next_num = len(existing) + 1
+            new_record = MeetingRecord(
+                meeting_id=f"MTG-{next_num:04d}",
+                meeting_title=result.meeting_title.strip(),
+                meeting_date=result.meeting_date.strip(),
+                meeting_summary=result.meeting_summary,
+                key_decisions=result.key_decisions,
+                follow_ups=result.follow_ups,
+                blockers=result.blockers,
+                action_item_count=len(result.action_items),
+            )
+            worksheet.append_rows([_meeting_to_row(new_record)], value_input_option="USER_ENTERED")
+            return new_record
+        except SheetsError:
+            raise
+        except Exception as exc:
+            raise SheetsAPIError(f"Failed to save meeting record to Google Sheets: {exc}") from exc
