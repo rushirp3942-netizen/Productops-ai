@@ -20,15 +20,37 @@ from src.llm_client import (
     LLMAPIError,
     MalformedResponseError,
     extract_meeting_insights,
+    generate_sprint_health_report,
 )
-from src.models import PRIORITY_OPTIONS, STATUS_OPTIONS, MeetingExtractionResult, TrackedTask
+from src.models import (
+    NOT_SPECIFIED,
+    PRIORITY_OPTIONS,
+    SCOPE_OPTIONS,
+    SPILLOVER_OPTIONS,
+    STATUS_OPTIONS,
+    MeetingExtractionResult,
+    SprintHealthReportAI,
+    TrackedTask,
+)
 from src.prompts import SAMPLE_MEETING
 from src.sheets_client import GoogleSheetsTaskStore, SheetsAPIError, SheetsConfigurationError
+from src.sprint_report import (
+    analyze_sprint,
+    build_scope_completion_chart,
+    build_status_chart,
+    build_workload_chart,
+    get_sample_sprint_tasks,
+    list_available_sprints,
+    sprint_report_to_csv_bytes,
+    sprint_report_to_pdf_bytes,
+)
 from src.task_tracker import (
     apply_tracker_edits,
     build_tasks_from_extraction,
+    bulk_assign_sprint,
     compute_task_metrics,
     filter_tasks,
+    merge_sprint_metadata_for_duplicates,
     tasks_to_csv_bytes,
     tasks_to_dataframe,
 )
@@ -113,6 +135,9 @@ def _init_session_state() -> None:
         "tracker_error": None,
         "tracker_table_version": 0,
         "tracker_save_message": None,
+        "sprint_use_sample": False,
+        "sprint_ai_reports": {},
+        "sprint_ai_raw_error": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -232,7 +257,12 @@ def _render_list_card(title: str, items: list[str], empty_message: str) -> None:
     )
 
 
-def _save_extracted_to_sheets(result: MeetingExtractionResult) -> None:
+def _save_extracted_to_sheets(
+    result: MeetingExtractionResult,
+    sprint_id: str = NOT_SPECIFIED,
+    sprint_name: str = NOT_SPECIFIED,
+    sprint_scope: str = NOT_SPECIFIED,
+) -> None:
     """Save extracted action items directly into Google Sheets without duplicates."""
     if not result.action_items:
         st.warning("There are no action items to save.")
@@ -242,22 +272,44 @@ def _save_extracted_to_sheets(result: MeetingExtractionResult) -> None:
     try:
         with st.spinner("Checking for duplicates and saving tasks to Google Sheets..."):
             existing_tasks = store.load_tasks()
-            new_tasks, skipped = build_tasks_from_extraction(result, existing_tasks)
-            if new_tasks:
+            updated_existing, updated_count = merge_sprint_metadata_for_duplicates(
+                existing_tasks,
+                result,
+                sprint_id=sprint_id,
+                sprint_name=sprint_name,
+                sprint_scope=sprint_scope,
+            )
+            new_tasks, skipped = build_tasks_from_extraction(
+                result,
+                updated_existing,
+                sprint_id=sprint_id,
+                sprint_name=sprint_name,
+                sprint_scope=sprint_scope,
+            )
+            all_tasks = [*updated_existing, *new_tasks]
+            if updated_count > 0:
+                store.save_all_tasks(all_tasks)
+            elif new_tasks:
                 store.append_tasks(new_tasks)
-            all_tasks = [*existing_tasks, *new_tasks]
+
             st.session_state["tracker_tasks"] = all_tasks
             st.session_state["tracker_loaded"] = True
             st.session_state["tracker_error"] = None
             st.session_state["tracker_table_version"] += 1
+            st.session_state["sprint_ai_reports"] = {}
 
-        if new_tasks and skipped == 0:
+        if new_tasks and updated_count == 0 and skipped == 0:
             st.success(f"Saved **{len(new_tasks)}** task(s) to Google Sheets Task Tracker!")
-        elif new_tasks and skipped > 0:
-            st.success(
-                f"Saved **{len(new_tasks)}** new task(s) to Google Sheets. "
-                f"Skipped **{skipped}** duplicate task(s) already in the tracker."
-            )
+        elif new_tasks or updated_count > 0:
+            parts: list[str] = []
+            if new_tasks:
+                parts.append(f"saved **{len(new_tasks)}** new task(s)")
+            if updated_count > 0:
+                parts.append(f"updated Sprint metadata on **{updated_count}** existing task(s)")
+            unchanged_dups = max(skipped - updated_count, 0)
+            if unchanged_dups > 0:
+                parts.append(f"skipped **{unchanged_dups}** unchanged duplicate(s)")
+            st.success("Google Sheets synced: " + ", ".join(parts) + ".")
         else:
             st.info(
                 f"All **{skipped}** task(s) from this meeting are already saved in the "
@@ -350,6 +402,23 @@ def _render_extractor_results(result: MeetingExtractionResult) -> None:
 
     st.write("")
     st.markdown("#### Export & Save to Task Tracker")
+    with st.expander("Optional: Assign Sprint metadata when saving to Task Tracker", expanded=False):
+        sp_col1, sp_col2, sp_col3 = st.columns(3)
+        with sp_col1:
+            save_sprint_id = st.text_input("Sprint ID", placeholder="e.g., SPR-12", key="extract_save_sprint_id")
+        with sp_col2:
+            save_sprint_name = st.text_input(
+                "Sprint Name", placeholder="e.g., Sprint 12 - Onboarding", key="extract_save_sprint_name"
+            )
+        with sp_col3:
+            save_sprint_scope = st.selectbox(
+                "Sprint Scope",
+                options=SCOPE_OPTIONS,
+                index=2,
+                key="extract_save_sprint_scope",
+                help="Mark 'Added Mid-Sprint' if these tasks were added after sprint kickoff.",
+            )
+
     dl_col1, dl_col2, dl_col3, _ = st.columns([1, 1, 1.5, 1.2])
     with dl_col1:
         st.download_button(
@@ -376,7 +445,12 @@ def _render_extractor_results(result: MeetingExtractionResult) -> None:
         )
 
     if save_to_tracker:
-        _save_extracted_to_sheets(updated_result)
+        _save_extracted_to_sheets(
+            updated_result,
+            sprint_id=save_sprint_id or NOT_SPECIFIED,
+            sprint_name=save_sprint_name or NOT_SPECIFIED,
+            sprint_scope=save_sprint_scope,
+        )
 
     with st.expander("Preview Validated JSON Output"):
         st.json(updated_result.model_dump())
@@ -541,6 +615,50 @@ def _render_tracker_tab() -> None:
         )
         return
 
+    unassigned_tasks_count = sum(1 for t in all_tasks if t.sprint_id == NOT_SPECIFIED)
+    if unassigned_tasks_count > 0:
+        with st.expander(
+            f"⚡ Quick Action: Assign a Sprint to {unassigned_tasks_count} unassigned task(s) at once",
+            expanded=False,
+        ):
+            b1, b2, b3, b4 = st.columns([1, 1.3, 1, 1])
+            with b1:
+                bulk_sid = st.text_input("Sprint ID", placeholder="e.g., SPR-11", key="bulk_sprint_id")
+            with b2:
+                bulk_sname = st.text_input(
+                    "Sprint Name", placeholder="e.g., Sprint-11 Onboarding", key="bulk_sprint_name"
+                )
+            with b3:
+                bulk_scope = st.selectbox("Sprint Scope", options=SCOPE_OPTIONS[:2], key="bulk_sprint_scope")
+            with b4:
+                st.write("")
+                st.write("")
+                if st.button("Apply & Save", key="bulk_assign_sprint_btn", width="stretch"):
+                    if not bulk_sid.strip():
+                        st.warning("Enter a Sprint ID first.")
+                    else:
+                        bulk_updated, bulk_changed = bulk_assign_sprint(
+                            all_tasks,
+                            sprint_id=bulk_sid,
+                            sprint_name=bulk_sname or NOT_SPECIFIED,
+                            sprint_scope=bulk_scope,
+                            only_unassigned=True,
+                        )
+                        if bulk_changed > 0:
+                            store = GoogleSheetsTaskStore(sheets_config)
+                            try:
+                                with st.spinner("Updating unassigned tasks in Google Sheets..."):
+                                    store.save_all_tasks(bulk_updated)
+                                st.session_state["tracker_tasks"] = bulk_updated
+                                st.session_state["tracker_table_version"] += 1
+                                st.session_state["sprint_ai_reports"] = {}
+                                st.session_state["tracker_save_message"] = (
+                                    f"Assigned **{bulk_changed}** unassigned task(s) to **{bulk_sid.strip()}**!"
+                                )
+                                st.rerun()
+                            except (SheetsConfigurationError, SheetsAPIError) as exc:
+                                st.error(f"Google Sheets error: {exc}")
+
     st.markdown("#### Filter Tasks")
     owner_options = sorted({t.owner for t in all_tasks})
     status_options = sorted({t.status for t in all_tasks})
@@ -571,9 +689,10 @@ def _render_tracker_tab() -> None:
         st.info("No tasks match the selected filters. Adjust or clear filters above to view tasks.")
         return
 
-    st.markdown("#### Task Board (Edit Owner, Deadline, Priority, or Status)")
+    st.markdown("#### Task Board (Edit Owner, Deadline, Priority, Status & Sprint Fields)")
     st.caption(
-        "Tip: Enter deadlines in `YYYY-MM-DD` format (e.g., `2026-12-03`) for automatic overdue detection."
+        "Tip: Enter dates in `YYYY-MM-DD` format (e.g., `2026-12-03`) and assign `Sprint ID` / `Story Points` "
+        "to include tasks in the **📊 Sprint Health Report**."
     )
 
     filtered_df = tasks_to_dataframe(filtered_tasks, reference_date=today)
@@ -606,6 +725,24 @@ def _render_tracker_tab() -> None:
             ),
             "blocker": st.column_config.TextColumn("Blocker", width="medium"),
             "created_date": st.column_config.TextColumn("Created Date", width="small"),
+            "sprint_id": st.column_config.TextColumn("Sprint ID", width="small", default=NOT_SPECIFIED),
+            "sprint_name": st.column_config.TextColumn("Sprint Name", width="medium", default=NOT_SPECIFIED),
+            "story_points": st.column_config.NumberColumn("Story Pts", min_value=0, step=1, format="%d"),
+            "completion_date": st.column_config.TextColumn(
+                "Completion Date",
+                width="small",
+                help="Use YYYY-MM-DD. Auto-filled when status changes to Done.",
+            ),
+            "sprint_scope": st.column_config.SelectboxColumn(
+                "Sprint Scope",
+                options=SCOPE_OPTIONS,
+                required=True,
+            ),
+            "spillover": st.column_config.SelectboxColumn(
+                "Spillover",
+                options=SPILLOVER_OPTIONS,
+                required=True,
+            ),
             "overdue": st.column_config.TextColumn("Schedule Status", width="small"),
         },
     )
@@ -656,6 +793,309 @@ def _render_tracker_tab() -> None:
                 st.error(f"Google Sheets error: {exc}")
 
 
+def _render_sprint_report_tab(selected_provider: str | None) -> None:
+    """Render Feature 3: AI-Powered Sprint Health Report Generator."""
+    today = date.today()
+    sheets_config = load_sheets_config()
+
+    head_col, sample_btn_col, live_btn_col = st.columns([2.6, 1.2, 1.2])
+    with head_col:
+        st.subheader("AI-Powered Sprint Health Report")
+        st.caption(
+            "Analyze actual sprint delivery, scope changes, spillover, story-point velocity, "
+            "team workload, and generate a grounded AI health summary."
+        )
+    with sample_btn_col:
+        st.write("")
+        if st.button("🧪 Use Sample Sprint Data", key="sprint_load_sample_btn", width="stretch"):
+            st.session_state["sprint_use_sample"] = True
+            st.session_state["sprint_ai_raw_error"] = None
+    with live_btn_col:
+        st.write("")
+        if st.button("🔄 Use Live Sheets Data", key="sprint_use_live_btn", width="stretch"):
+            st.session_state["sprint_use_sample"] = False
+            st.session_state["sprint_ai_raw_error"] = None
+            if sheets_config is not None:
+                with st.spinner("Syncing tasks from Google Sheets..."):
+                    _sync_tracker_from_sheets()
+
+    using_sample = bool(st.session_state.get("sprint_use_sample"))
+    if using_sample:
+        source_tasks = get_sample_sprint_tasks(reference_date=today)
+        data_source_label = "Sample Sprint Dataset (Preview)"
+        source_key = "sample"
+        st.info(
+            "Viewing the **Sample Sprint Dataset** (`SPR-12` and `SPR-13`) for testing. "
+            "These sample tasks are not saved to your Google Sheet."
+        )
+    else:
+        if sheets_config is not None and not st.session_state["tracker_loaded"]:
+            with st.spinner("Loading sprint tasks from Google Sheets..."):
+                _sync_tracker_from_sheets()
+
+        if st.session_state.get("tracker_error"):
+            st.error(f"Google Sheets error: {st.session_state['tracker_error']}")
+            st.caption("Tip: Click **🧪 Use Sample Sprint Data** above to test Sprint Health Reports right away.")
+            return
+
+        source_tasks = list(st.session_state.get("tracker_tasks", []))
+        data_source_label = "Live Google Sheets"
+        source_key = "live"
+
+        if sheets_config is None and not source_tasks:
+            st.warning(
+                "Google Sheets is not connected yet, and no live tasks are loaded. "
+                "Click **🧪 Use Sample Sprint Data** above to test Feature 3 with sample sprints."
+            )
+            return
+
+    sprints = list_available_sprints(source_tasks)
+    unassigned_count = sum(1 for t in source_tasks if not t.sprint_id or t.sprint_id == NOT_SPECIFIED)
+
+    if not sprints:
+        st.info(
+            "No sprints found in your current task list yet. Assign a **Sprint ID** (e.g., `SPR-12`) "
+            "to tasks in the **📋 Automated Task Tracker** tab, or click **🧪 Use Sample Sprint Data** above."
+        )
+        return
+
+    if unassigned_count > 0:
+        st.caption(
+            f"Note: **{unassigned_count}** task(s) without a `Sprint ID` (`Not specified`) are excluded "
+            "from sprint-level analytics."
+        )
+
+    sprint_labels = [s.label for s in sprints]
+    selected_idx = st.selectbox(
+        "Select Sprint to Analyze",
+        options=range(len(sprints)),
+        format_func=lambda idx: sprint_labels[idx],
+        key=f"sprint_selector_{source_key}",
+    )
+    selected_sprint = sprints[selected_idx]
+
+    metrics, sprint_tasks = analyze_sprint(
+        source_tasks,
+        sprint_id=selected_sprint.sprint_id,
+        sprint_name=selected_sprint.sprint_name,
+        reference_date=today,
+    )
+
+    if metrics.total_tasks == 0:
+        st.info(f"Sprint `{selected_sprint.sprint_id}` has no tasks yet.")
+        return
+
+    # --- SECTION A: ACTUAL CALCULATED METRICS ---
+    st.divider()
+    st.markdown("### 📊 Actual Sprint Metrics (Calculated from Task Records)")
+    st.caption(f"Data Source: **{data_source_label}** • Report Date: **{metrics.report_date}**")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total Tasks", metrics.total_tasks)
+    c2.metric("Completed Tasks", metrics.completed_tasks)
+    c3.metric("Pending Tasks", metrics.pending_tasks)
+    c4.metric("Blocked Tasks", metrics.blocked_tasks)
+    c5.metric("Overdue Tasks", metrics.overdue_tasks, help="Excludes completed tasks.")
+
+    r1, r2, r3, r4, r5 = st.columns(5)
+    r1.metric("Completion Rate", f"{metrics.completion_rate}%")
+    r2.metric("Pending Rate", f"{metrics.pending_rate}%")
+    r3.metric("Blocked Rate", f"{metrics.blocked_rate}%")
+    r4.metric(
+        "Sprint Spillover",
+        f"{metrics.spillover_tasks} ({metrics.spillover_rate}%)",
+        help="Tasks explicitly marked as Moved to Next Sprint.",
+    )
+    on_time_display = (
+        f"{metrics.on_time_completion_rate}%"
+        if metrics.on_time_completion_rate is not None
+        else "N/A"
+    )
+    on_time_help = (
+        f"{metrics.on_time_count} of {metrics.on_time_evaluable_count} completed task(s) with both "
+        "a calendar deadline and completion date finished on or before deadline."
+        if metrics.on_time_evaluable_count > 0
+        else "No completed tasks have both a calendar deadline and completion date."
+    )
+    r5.metric("On-Time Completion", on_time_display, help=on_time_help)
+
+    st.write("")
+    scope_col, velocity_col = st.columns(2)
+    with scope_col:
+        planned_rate_txt = (
+            f"{metrics.planned_completion_rate}% ({metrics.planned_completed_tasks}/{metrics.planned_tasks})"
+            if metrics.planned_completion_rate is not None
+            else "N/A"
+        )
+        creep_txt = f"{metrics.scope_creep_rate}%" if metrics.scope_creep_rate is not None else "N/A"
+        st.markdown(
+            f"""
+            <div class="saas-card">
+                <h4>🎯 Sprint Scope Integrity (Planned vs Added)</h4>
+                <ul style="margin:0; padding-left:1.2rem; color:#334155;">
+                    <li><strong>Originally Planned Tasks:</strong> {metrics.planned_tasks} (Completed: {planned_rate_txt})</li>
+                    <li><strong>Added Mid-Sprint Tasks:</strong> {metrics.added_mid_sprint_tasks} (Completed: {metrics.added_completed_tasks})</li>
+                    <li><strong>Mid-Sprint Scope Change:</strong> {creep_txt}</li>
+                    <li><strong>Unspecified Scope Tasks:</strong> {metrics.unspecified_scope_tasks}</li>
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    with velocity_col:
+        if metrics.has_story_points:
+            sp_body = (
+                f"<li><strong>Completed Velocity:</strong> {metrics.completed_story_points} / "
+                f"{metrics.total_story_points} pts ({metrics.story_point_completion_rate}%)</li>"
+                f"<li><strong>Planned vs Added Story Points:</strong> {metrics.planned_story_points} planned / "
+                f"{metrics.added_story_points} added mid-sprint</li>"
+                f"<li><strong>Tasks Missing Story Points:</strong> {metrics.story_points_missing_count}</li>"
+            )
+        else:
+            sp_body = (
+                "<li><strong>Story Points & Velocity:</strong> <em>Not available</em> — no story points "
+                "have been assigned to tasks in this sprint.</li>"
+                f"<li><strong>Tasks Missing Story Points:</strong> {metrics.story_points_missing_count} of {metrics.total_tasks}</li>"
+            )
+        st.markdown(
+            f"""
+            <div class="saas-card">
+                <h4>⚡ Story Points & Velocity</h4>
+                <ul style="margin:0; padding-left:1.2rem; color:#334155;">
+                    {sp_body}
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # --- SECTION B: CHARTS ---
+    st.write("")
+    st.markdown("#### Sprint Analytics Charts")
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.altair_chart(build_status_chart(metrics), width="stretch")
+    with ch2:
+        st.altair_chart(build_scope_completion_chart(metrics), width="stretch")
+
+    st.altair_chart(build_workload_chart(metrics.workload_rows), width="stretch")
+
+    with st.expander("View Team-Member Workload & Sprint Task Table"):
+        workload_df = pd.DataFrame(metrics.workload_rows)
+        st.dataframe(workload_df, width="stretch", hide_index=True)
+        st.dataframe(tasks_to_dataframe(sprint_tasks, reference_date=today), width="stretch", hide_index=True)
+
+    # --- SECTION C: AI-POWERED SPRINT HEALTH SUMMARY ---
+    st.divider()
+    st.markdown("### 🤖 AI-Powered Sprint Health Summary & Recommendations")
+    st.caption(
+        "AI-generated narrative grounded strictly in the actual calculated metrics and task records above."
+    )
+
+    report_cache_key = f"{source_key}:{selected_sprint.sprint_id}"
+    ai_reports_cache: dict[str, SprintHealthReportAI] = st.session_state["sprint_ai_reports"]
+
+    gen_col, _ = st.columns([1.6, 3.4])
+    with gen_col:
+        gen_clicked = st.button(
+            "⚡ Generate AI Sprint Summary",
+            key="generate_sprint_ai_btn",
+            type="primary",
+            width="stretch",
+        )
+
+    if gen_clicked:
+        st.session_state["sprint_ai_raw_error"] = None
+        llm_config = load_llm_config(selected_provider)
+        with st.spinner("Generating grounded AI sprint health report..."):
+            try:
+                ai_report = generate_sprint_health_report(
+                    config=llm_config,
+                    metrics_payload=metrics.to_prompt_dict(),
+                    sprint_tasks=sprint_tasks,
+                )
+                ai_reports_cache[report_cache_key] = ai_report
+            except ConfigurationError as exc:
+                st.error(f"Configuration error: {exc}")
+            except LLMAPIError as exc:
+                st.error(f"API error: {exc}")
+            except MalformedResponseError as exc:
+                st.error(f"Validation error: {exc}")
+                st.session_state["sprint_ai_raw_error"] = exc.raw_response
+
+    if st.session_state.get("sprint_ai_raw_error"):
+        with st.expander("Inspect malformed AI sprint output"):
+            st.code(st.session_state["sprint_ai_raw_error"], language="json")
+
+    current_ai_report = ai_reports_cache.get(report_cache_key)
+    if current_ai_report is not None:
+        st.markdown("#### Overall Performance (AI-Generated)")
+        st.info(current_ai_report.overall_performance)
+
+        row_a1, row_a2 = st.columns(2)
+        with row_a1:
+            _render_list_card(
+                "🔍 Key Observations",
+                current_ai_report.key_observations,
+                "No observations returned.",
+            )
+        with row_a2:
+            _render_list_card(
+                "🎯 Recommended Next Actions",
+                current_ai_report.recommended_next_actions,
+                "No recommended actions returned.",
+            )
+
+        st.write("")
+        row_b1, row_b2 = st.columns(2)
+        with row_b1:
+            _render_list_card(
+                "⚠️ Risks",
+                current_ai_report.risks,
+                "No sprint risks identified from current records.",
+            )
+        with row_b2:
+            _render_list_card(
+                "🚧 Blockers",
+                current_ai_report.blockers,
+                "No active blockers reported in sprint tasks.",
+            )
+
+    # --- SECTION D: EXPORT ---
+    st.divider()
+    st.markdown("#### Export Sprint Report")
+    exp_col1, exp_col2, _ = st.columns([1.2, 1.2, 2.6])
+    safe_sprint_slug = selected_sprint.sprint_id.lower().replace(" ", "-")
+    with exp_col1:
+        st.download_button(
+            label="⬇️ Download Sprint Report (PDF)",
+            data=sprint_report_to_pdf_bytes(
+                metrics,
+                sprint_tasks,
+                ai_report=current_ai_report,
+                data_source_label=data_source_label,
+                reference_date=today,
+            ),
+            file_name=f"productops-{safe_sprint_slug}-health-report-{today.isoformat()}.pdf",
+            mime="application/pdf",
+            width="stretch",
+        )
+    with exp_col2:
+        st.download_button(
+            label="⬇️ Download Sprint Report (CSV)",
+            data=sprint_report_to_csv_bytes(
+                metrics,
+                sprint_tasks,
+                ai_report=current_ai_report,
+                reference_date=today,
+            ),
+            file_name=f"productops-{safe_sprint_slug}-health-report-{today.isoformat()}.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+
+
 def main() -> None:
     """Main Streamlit entry point."""
     _inject_saas_styles()
@@ -666,18 +1106,24 @@ def main() -> None:
     st.markdown('<span class="hero-badge">PRODUCTOPS AI • WORKSPACE</span>', unsafe_allow_html=True)
     st.markdown('<h1 class="hero-title">ProductOps AI</h1>', unsafe_allow_html=True)
     st.markdown(
-        '<p class="hero-subtitle">Extract structured action items from meeting transcripts and '
-        "track execution in Google Sheets.</p>",
+        '<p class="hero-subtitle">Extract action items from meetings, track tasks in Google Sheets, '
+        "and generate AI-powered Sprint Health Reports.</p>",
         unsafe_allow_html=True,
     )
 
-    tab_extractor, tab_tracker = st.tabs(
-        ["📝 Meeting Action-Item Extractor", "📋 Automated Task Tracker"]
+    tab_extractor, tab_tracker, tab_sprint = st.tabs(
+        [
+            "📝 Meeting Action-Item Extractor",
+            "📋 Automated Task Tracker",
+            "📊 Sprint Health Report",
+        ]
     )
     with tab_extractor:
         _render_extractor_tab(selected_provider)
     with tab_tracker:
         _render_tracker_tab()
+    with tab_sprint:
+        _render_sprint_report_tab(selected_provider)
 
 
 if __name__ == "__main__":

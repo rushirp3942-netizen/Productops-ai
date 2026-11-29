@@ -51,12 +51,19 @@ def _task_to_row(task: TrackedTask) -> list[str]:
         task.status,
         task.blocker,
         task.created_date,
+        task.sprint_id,
+        task.sprint_name,
+        "" if task.story_points is None else str(task.story_points),
+        task.completion_date,
+        task.sprint_scope,
+        task.spillover,
     ]
 
 
 def _row_to_task(row: list[str], col_index: dict[str, int]) -> TrackedTask | None:
     """Parse a raw Google Sheets row into a validated `TrackedTask`.
 
+    Supports both legacy 9-column rows and extended 15-column sprint rows.
     Returns `None` for empty rows or rows missing both task_id and description.
     """
     if not any(str(cell).strip() for cell in row):
@@ -84,6 +91,12 @@ def _row_to_task(row: list[str], col_index: dict[str, int]) -> TrackedTask | Non
         status=_cell("status", NOT_SPECIFIED),
         blocker=_cell("blocker", "None"),
         created_date=_cell("created date", date.today().isoformat()),
+        sprint_id=_cell("sprint id", NOT_SPECIFIED),
+        sprint_name=_cell("sprint name", NOT_SPECIFIED),
+        story_points=_cell("story points", "") or None,
+        completion_date=_cell("completion date", NOT_SPECIFIED),
+        sprint_scope=_cell("sprint scope", NOT_SPECIFIED),
+        spillover=_cell("spillover", "No"),
     )
 
 
@@ -168,10 +181,15 @@ class GoogleSheetsTaskStore:
         return worksheet
 
     def _ensure_headers(self, worksheet: Any, rows: list[list[str]]) -> list[list[str]]:
-        """Ensure row 1 contains the expected headers when the sheet is blank."""
+        """Ensure row 1 contains all current headers, upgrading legacy sheets cleanly."""
         if not rows or not any(cell.strip() for cell in rows[0]):
             worksheet.update(range_name="A1", values=[TRACKER_HEADERS], value_input_option="USER_ENTERED")
             return [TRACKER_HEADERS]
+        existing_headers = [c.strip().lower() for c in rows[0] if c.strip()]
+        expected_headers = [h.lower() for h in TRACKER_HEADERS]
+        if existing_headers != expected_headers and len(existing_headers) < len(expected_headers):
+            worksheet.update(range_name="A1", values=[TRACKER_HEADERS], value_input_option="USER_ENTERED")
+            rows[0] = TRACKER_HEADERS
         return rows
 
     def load_tasks(self) -> list[TrackedTask]:

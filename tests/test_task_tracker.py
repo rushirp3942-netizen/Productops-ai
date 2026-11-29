@@ -22,9 +22,11 @@ from src.task_tracker import (
     TRACKER_HEADERS,
     apply_tracker_edits,
     build_tasks_from_extraction,
+    bulk_assign_sprint,
     compute_task_metrics,
     filter_tasks,
     is_task_overdue,
+    merge_sprint_metadata_for_duplicates,
     parse_deadline_date,
     tasks_to_csv_bytes,
     tasks_to_dataframe,
@@ -234,8 +236,8 @@ def test_filters_edits_and_csv_export_preserve_hidden_rows() -> None:
     csv_text = tasks_to_csv_bytes(updated_all, reference_date=today).decode("utf-8")
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert rows[0] == [*TRACKER_HEADERS, "Overdue"]
-    assert rows[1][6] == "Done"
-    assert rows[1][9] == "No"
+    assert rows[1][rows[0].index("Status")] == "Done"
+    assert rows[1][rows[0].index("Overdue")] == "No"
 
 
 def test_sheets_store_missing_config_and_row_roundtrip() -> None:
@@ -285,3 +287,58 @@ def test_sheets_store_load_and_append_with_mock_worksheet() -> None:
 
     store.append_tasks(loaded)
     mock_ws.append_rows.assert_called_once()
+
+
+def test_merge_sprint_metadata_on_duplicate_save_and_bulk_assign() -> None:
+    extraction = _sample_extraction()
+    existing = [
+        TrackedTask(
+            task_id="TSK-0001",
+            meeting_title="Q4 Onboarding Sync",
+            task_description="Update Figma prototype",
+            owner="Liam",
+            deadline="2026-11-20",
+            priority="High",
+            status="Pending",
+            blocker="None",
+            created_date="2026-11-28",
+        ),
+        TrackedTask(
+            task_id="TSK-0002",
+            meeting_title="Other Meeting",
+            task_description="Keep untouched",
+            owner="Maya",
+            deadline="2026-12-01",
+            priority="Low",
+            status="Done",
+            blocker="None",
+            created_date="2026-11-28",
+            sprint_id="SPR-10",
+            sprint_name="Sprint 10",
+            sprint_scope="Planned",
+        ),
+    ]
+
+    merged, updated_count = merge_sprint_metadata_for_duplicates(
+        existing,
+        extraction,
+        sprint_id="SPR-11",
+        sprint_name="Sprint-11 Onboarding",
+        sprint_scope="Planned",
+    )
+    assert updated_count == 1
+    assert merged[0].sprint_id == "SPR-11"
+    assert merged[0].sprint_name == "Sprint-11 Onboarding"
+    assert merged[0].sprint_scope == "Planned"
+    assert merged[1].sprint_id == "SPR-10"
+
+    bulk_res, bulk_changed = bulk_assign_sprint(
+        existing,
+        sprint_id="SPR-12",
+        sprint_name="Sprint 12",
+        sprint_scope="Planned",
+        only_unassigned=True,
+    )
+    assert bulk_changed == 1
+    assert bulk_res[0].sprint_id == "SPR-12"
+    assert bulk_res[1].sprint_id == "SPR-10"

@@ -62,6 +62,30 @@ _STATUS_MAP = {
 
 PRIORITY_OPTIONS = ["High", "Medium", "Low", NOT_SPECIFIED]
 STATUS_OPTIONS = ["Pending", "In Progress", "Blocked", "Done", NOT_SPECIFIED]
+SCOPE_OPTIONS = ["Planned", "Added Mid-Sprint", NOT_SPECIFIED]
+SPILLOVER_OPTIONS = ["No", "Moved to Next Sprint"]
+
+_SCOPE_MAP = {
+    "planned": "Planned",
+    "original": "Planned",
+    "originally planned": "Planned",
+    "added mid-sprint": "Added Mid-Sprint",
+    "added": "Added Mid-Sprint",
+    "mid-sprint": "Added Mid-Sprint",
+    "unplanned": "Added Mid-Sprint",
+    "scope creep": "Added Mid-Sprint",
+}
+
+_SPILLOVER_MAP = {
+    "no": "No",
+    "false": "No",
+    "none": "No",
+    "yes": "Moved to Next Sprint",
+    "true": "Moved to Next Sprint",
+    "moved": "Moved to Next Sprint",
+    "spillover": "Moved to Next Sprint",
+    "moved to next sprint": "Moved to Next Sprint",
+}
 
 
 def _normalize_optional_text(value: Any) -> str:
@@ -174,6 +198,28 @@ def _normalize_blocker(value: Any) -> str:
     return text
 
 
+def _normalize_story_points(value: Any) -> int | None:
+    """Parse non-negative integer story points or return `None` when missing/invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if value != value:  # NaN check
+            return None
+        return int(value) if value >= 0 else None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = str(value).strip()
+    if not text or text.lower() in _MISSING_TOKENS:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError:
+        return None
+    if parsed != parsed or parsed < 0:
+        return None
+    return int(round(parsed))
+
+
 class TrackedTask(BaseModel):
     """A persistent task stored in the Google Sheets Task Tracker."""
 
@@ -188,10 +234,16 @@ class TrackedTask(BaseModel):
     status: str = Field(default=NOT_SPECIFIED)
     blocker: str = Field(default="None")
     created_date: str = Field(..., min_length=1)
+    sprint_id: str = Field(default=NOT_SPECIFIED)
+    sprint_name: str = Field(default=NOT_SPECIFIED)
+    story_points: int | None = Field(default=None)
+    completion_date: str = Field(default=NOT_SPECIFIED)
+    sprint_scope: str = Field(default=NOT_SPECIFIED)
+    spillover: str = Field(default="No")
 
-    @field_validator("owner", "deadline", mode="before")
+    @field_validator("owner", "deadline", "sprint_id", "sprint_name", "completion_date", mode="before")
     @classmethod
-    def normalize_owner_and_deadline(cls, value: Any) -> str:
+    def normalize_optional_fields(cls, value: Any) -> str:
         return _normalize_optional_text(value)
 
     @field_validator("priority", mode="before")
@@ -214,3 +266,50 @@ class TrackedTask(BaseModel):
     @classmethod
     def normalize_blocker(cls, value: Any) -> str:
         return _normalize_blocker(value)
+
+    @field_validator("story_points", mode="before")
+    @classmethod
+    def validate_story_points(cls, value: Any) -> int | None:
+        return _normalize_story_points(value)
+
+    @field_validator("sprint_scope", mode="before")
+    @classmethod
+    def normalize_sprint_scope(cls, value: Any) -> str:
+        text = _normalize_optional_text(value)
+        if text == NOT_SPECIFIED:
+            return NOT_SPECIFIED
+        return _SCOPE_MAP.get(text.lower(), text)
+
+    @field_validator("spillover", mode="before")
+    @classmethod
+    def normalize_spillover(cls, value: Any) -> str:
+        if value is None:
+            return "No"
+        text = str(value).strip()
+        if not text:
+            return "No"
+        return _SPILLOVER_MAP.get(text.lower(), "No")
+
+
+class SprintHealthReportAI(BaseModel):
+    """Validated structured JSON output for the AI Sprint Health Report."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    overall_performance: str = Field(..., min_length=1)
+    key_observations: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    blockers: list[str] = Field(default_factory=list)
+    recommended_next_actions: list[str] = Field(default_factory=list)
+
+    @field_validator("overall_performance", mode="before")
+    @classmethod
+    def validate_performance(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            raise ValueError("overall_performance must be a non-empty string.")
+        return str(value).strip()
+
+    @field_validator("key_observations", "risks", "blockers", "recommended_next_actions", mode="before")
+    @classmethod
+    def validate_report_lists(cls, value: Any) -> list[str]:
+        return _normalize_string_list(value)

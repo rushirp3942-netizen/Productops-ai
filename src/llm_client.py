@@ -4,17 +4,30 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+import time
+from typing import Any, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from src.config import AppConfig
-from src.models import MeetingExtractionPayload, MeetingExtractionResult
-from src.prompts import SYSTEM_PROMPT, build_user_prompt
+from src.models import (
+    MeetingExtractionPayload,
+    MeetingExtractionResult,
+    SprintHealthReportAI,
+    TrackedTask,
+)
+from src.prompts import (
+    SPRINT_REPORT_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    build_sprint_report_prompt,
+    build_user_prompt,
+)
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 class ExtractionError(Exception):
-    """Base error raised during meeting extraction."""
+    """Base error raised during LLM extraction or report generation."""
 
 
 class ConfigurationError(ExtractionError):
@@ -42,16 +55,8 @@ def _strip_code_fences(raw_text: str) -> str:
     return cleaned
 
 
-def parse_and_validate_response(
-    raw_text: str,
-    meeting_title: str,
-    meeting_date: str,
-) -> MeetingExtractionResult:
-    """Parse raw LLM text into JSON and validate it with Pydantic.
-
-    Raises `MalformedResponseError` if the text cannot be parsed or violates
-    the expected schema.
-    """
+def _parse_json_model(raw_text: str, model_cls: type[ModelT]) -> ModelT:
+    """Parse raw LLM text as JSON and validate against a Pydantic model."""
     if not raw_text or not raw_text.strip():
         raise MalformedResponseError("The model returned an empty response.", raw_response=raw_text or "")
 
@@ -60,7 +65,6 @@ def parse_and_validate_response(
     try:
         parsed: Any = json.loads(candidate)
     except json.JSONDecodeError as exc:
-        # Fallback: try extracting the outermost JSON object if extra prose surrounded it.
         start = candidate.find("{")
         end = candidate.rfind("}")
         if start != -1 and end > start:
@@ -84,13 +88,21 @@ def parse_and_validate_response(
         )
 
     try:
-        payload = MeetingExtractionPayload.model_validate(parsed)
+        return model_cls.model_validate(parsed)
     except ValidationError as exc:
         raise MalformedResponseError(
             f"The model response did not match the required schema: {exc.errors()[0]['msg']}",
             raw_response=raw_text,
         ) from exc
 
+
+def parse_and_validate_response(
+    raw_text: str,
+    meeting_title: str,
+    meeting_date: str,
+) -> MeetingExtractionResult:
+    """Parse raw LLM text into JSON and validate it as a `MeetingExtractionResult`."""
+    payload = _parse_json_model(raw_text, MeetingExtractionPayload)
     return MeetingExtractionResult(
         meeting_title=meeting_title.strip(),
         meeting_date=meeting_date.strip(),
@@ -98,7 +110,12 @@ def parse_and_validate_response(
     )
 
 
-def _call_openai(config: AppConfig, user_prompt: str) -> str:
+def parse_and_validate_sprint_report(raw_text: str) -> SprintHealthReportAI:
+    """Parse raw LLM text into JSON and validate it as a `SprintHealthReportAI`."""
+    return _parse_json_model(raw_text, SprintHealthReportAI)
+
+
+def _call_openai(config: AppConfig, system_prompt: str, user_prompt: str) -> str:
     """Call OpenAI Chat Completions API with JSON mode enabled."""
     try:
         from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
@@ -112,7 +129,7 @@ def _call_openai(config: AppConfig, user_prompt: str) -> str:
             temperature=0.0,
             response_format={"type": "json_object"},
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         )
@@ -130,7 +147,7 @@ def _call_openai(config: AppConfig, user_prompt: str) -> str:
         raise LLMAPIError(f"Unexpected error calling OpenAI: {exc}") from exc
 
 
-def _call_gemini(config: AppConfig, user_prompt: str) -> str:
+def _call_gemini(config: AppConfig, system_prompt: str, user_prompt: str) -> str:
     """Call Google Gemini API with structured JSON MIME type."""
     try:
         from google import genai
@@ -140,29 +157,58 @@ def _call_gemini(config: AppConfig, user_prompt: str) -> str:
             "The `google-genai` package is not installed. Run `pip install -r requirements.txt`."
         ) from exc
 
-    try:
-        client = genai.Client(
-            api_key=config.api_key,
-            http_options=types.HttpOptions(api_version="v1beta"),
+    client = genai.Client(
+        api_key=config.api_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model=config.model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                ),
+            )
+            return response.text or ""
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            lowered = msg.lower()
+            if "api key" in lowered or "permission_denied" in lowered or "401" in lowered or "403" in lowered:
+                raise ConfigurationError("Gemini rejected the API key. Check your `GEMINI_API_KEY` secret.") from exc
+            is_transient = "503" in lowered or "unavailable" in lowered or "high demand" in lowered
+            if is_transient and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if is_transient:
+                raise LLMAPIError(
+                    "Gemini servers are temporarily busy (503). Please wait a few seconds and try again."
+                ) from exc
+            if "quota" in lowered or "429" in lowered or "resource_exhausted" in lowered:
+                raise LLMAPIError("Gemini rate limit or quota exceeded. Please wait a moment and try again.") from exc
+            raise LLMAPIError(f"Gemini API error: {msg}") from exc
+
+    raise LLMAPIError(f"Gemini API error: {last_exc}")
+
+
+def _call_llm_json(config: AppConfig | None, system_prompt: str, user_prompt: str) -> str:
+    """Route a structured JSON generation request to the configured LLM provider."""
+    if config is None:
+        raise ConfigurationError(
+            "No valid API key found. Add `OPENAI_API_KEY` or `GEMINI_API_KEY` to "
+            "`.streamlit/secrets.toml` or your `.env` file."
         )
-        response = client.models.generate_content(
-            model=config.model,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.0,
-                response_mime_type="application/json",
-            ),
-        )
-        return response.text or ""
-    except Exception as exc:
-        msg = str(exc)
-        lowered = msg.lower()
-        if "api key" in lowered or "permission_denied" in lowered or "401" in lowered or "403" in lowered:
-            raise ConfigurationError("Gemini rejected the API key. Check your `GEMINI_API_KEY` secret.") from exc
-        if "quota" in lowered or "429" in lowered or "resource_exhausted" in lowered:
-            raise LLMAPIError("Gemini rate limit or quota exceeded. Please wait a moment and try again.") from exc
-        raise LLMAPIError(f"Gemini API error: {msg}") from exc
+
+    if config.provider == "openai":
+        return _call_openai(config, system_prompt, user_prompt)
+    if config.provider == "gemini":
+        return _call_gemini(config, system_prompt, user_prompt)
+    raise ConfigurationError(f"Unsupported LLM provider: {config.provider}")
 
 
 def extract_meeting_insights(
@@ -173,23 +219,24 @@ def extract_meeting_insights(
     transcript: str,
 ) -> MeetingExtractionResult:
     """Extract and validate structured meeting insights using the configured LLM."""
-    if config is None:
-        raise ConfigurationError(
-            "No valid API key found. Add `OPENAI_API_KEY` or `GEMINI_API_KEY` to "
-            "`.streamlit/secrets.toml` or your `.env` file."
-        )
-
     user_prompt = build_user_prompt(meeting_title, meeting_date, transcript)
-
-    if config.provider == "openai":
-        raw_text = _call_openai(config, user_prompt)
-    elif config.provider == "gemini":
-        raw_text = _call_gemini(config, user_prompt)
-    else:
-        raise ConfigurationError(f"Unsupported LLM provider: {config.provider}")
-
+    raw_text = _call_llm_json(config, SYSTEM_PROMPT, user_prompt)
     return parse_and_validate_response(
         raw_text=raw_text,
         meeting_title=meeting_title,
         meeting_date=meeting_date,
     )
+
+
+def generate_sprint_health_report(
+    *,
+    config: AppConfig | None,
+    metrics_payload: dict[str, Any],
+    sprint_tasks: list[TrackedTask],
+) -> SprintHealthReportAI:
+    """Generate a grounded AI Sprint Health Report from calculated metrics and tasks."""
+    metrics_json = json.dumps(metrics_payload, indent=2)
+    tasks_json = json.dumps([t.model_dump() for t in sprint_tasks], indent=2)
+    user_prompt = build_sprint_report_prompt(metrics_json, tasks_json)
+    raw_text = _call_llm_json(config, SPRINT_REPORT_SYSTEM_PROMPT, user_prompt)
+    return parse_and_validate_sprint_report(raw_text)

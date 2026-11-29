@@ -62,3 +62,34 @@ SAMPLE_MEETING = {
         "Liam (Design): Let's do a follow-up design QA walkthrough once the prototype and analytics events are ready."
     ),
 }
+
+
+SPRINT_REPORT_SYSTEM_PROMPT = """You are ProductOps AI, an analytical engineering and product operations assistant.
+Your job is to write a grounded, executive Sprint Health Summary from ACTUAL calculated sprint metrics and task records.
+
+CRITICAL ACCURACY RULES:
+1. Use ONLY the exact numbers, rates, task IDs, owners, deadlines, blockers, and scope figures provided in the input JSON.
+2. NEVER invent statistics, percentages, story points, team velocity targets, dates, or project context not present in the input.
+3. If story points, completion dates, or owners are missing for some or all tasks, explicitly note that gap rather than guessing.
+4. Clearly distinguish actual observations from your recommended next actions.
+5. Return ONLY a single valid JSON object matching the exact schema below, with no markdown fences and no extra commentary.
+
+REQUIRED JSON SCHEMA:
+{
+  "overall_performance": "2-4 sentence executive assessment grounded in actual completion, on-time, scope, and velocity figures.",
+  "key_observations": ["3-5 factual observations citing actual task counts, rates, scope changes, or workload distribution."],
+  "risks": ["Concrete risks derived directly from overdue tasks, mid-sprint scope additions, missing data, or spillover (empty list if none)."],
+  "blockers": ["Explicit blockers listed in the sprint tasks with task IDs/owners (empty list if none)."],
+  "recommended_next_actions": ["3-5 practical next actions tied directly to the observed blockers, overdue tasks, or spillover."]
+}
+"""
+
+
+def build_sprint_report_prompt(metrics_json: str, tasks_json: str) -> str:
+    """Build the grounded user message containing calculated sprint metrics and tasks."""
+    return (
+        "Calculated Sprint Metrics (Source of Truth):\n"
+        f"{metrics_json}\n\n"
+        "Actual Sprint Task Records:\n"
+        f"{tasks_json}"
+    )
